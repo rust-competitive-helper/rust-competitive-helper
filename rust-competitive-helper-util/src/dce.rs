@@ -146,15 +146,34 @@ fn collect_entry_refs(entry_code: &str) -> (HashSet<String>, HashSet<String>) {
 /// after `.` (field/method access) or `::` (path segment). These are
 /// the names an impl item might have been referenced through.
 fn collect_dot_and_path_refs(stream: TokenStream, out: &mut HashSet<String>) {
+    collect_refs_rec(stream, out, false);
+}
+
+/// Walk `stream` and record every ident that might name an impl item we
+/// mustn't prune. In normal code we only count idents preceded by `.`
+/// or `::` (so a local shadow doesn't keep an unrelated method alive);
+/// inside a macro invocation's body we count every ident, because the
+/// macro can turn a bare arg into a method name — e.g.
+/// `rational_op_impl!(Add add AddAssign add_assign add_rational, …)`
+/// forwards `add_rational` to `self.$impl(..)`, and the dot-only rule
+/// would miss it and let `prune_impl_items` drop the method.
+fn collect_refs_rec(stream: TokenStream, out: &mut HashSet<String>, in_macro_body: bool) {
     let tts: Vec<TokenTree> = stream.into_iter().collect();
     for (i, tt) in tts.iter().enumerate() {
         if let TokenTree::Ident(id) = tt {
-            if is_after_dot_or_colon(&tts, i) {
+            if in_macro_body || is_after_dot_or_colon(&tts, i) {
                 out.insert(id.to_string());
             }
         }
         if let TokenTree::Group(g) = tt {
-            collect_dot_and_path_refs(g.stream(), out);
+            // Macro invocations look like `IDENT ! (…)` / `IDENT ! […]`
+            // / `IDENT ! {…}`. `macro_rules! name { body }` puts a name
+            // between the `!` and the body group so it doesn't match
+            // and its template stays on the stricter dot-only rule.
+            let is_macro_body = i >= 2
+                && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '!')
+                && matches!(&tts[i - 2], TokenTree::Ident(_));
+            collect_refs_rec(g.stream(), out, in_macro_body || is_macro_body);
         }
     }
 }
